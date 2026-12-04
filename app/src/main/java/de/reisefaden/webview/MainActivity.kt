@@ -3,17 +3,27 @@ package de.reisefaden.webview
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Base64
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -28,27 +38,49 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val APP_URL = "https://reisefaden.vercel.app/"
+
+        // true  = Echtes 100-%-Fullscreen (Uhr, Akku & Nav-Leiste ausgeblendet; per Rand-Wisch kurz sichtbar)
+        // false = Edge-to-Edge wie bei normalen Apps (Leisten bleiben transparent sichtbar, keine Balken)
+        private const val HIDE_SYSTEM_BARS = true
+
         private const val EXTRA_PICK_IMAGES_LOCATION =
             "android.provider.extra.PICK_IMAGES_REQUEST_LOCATION_METADATA_ACCESS"
     }
+
+    private data class ActiveDownload(
+        val fileName: String,
+        val outputStream: OutputStream,
+        val mediaStoreUri: Uri? = null,
+        val legacyFile: File? = null
+    )
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingChooserParams: WebChromeClient.FileChooserParams? = null
     private var pendingGeoOrigin: String? = null
     private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+    private var wasImeVisible = false
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val activeDownloads = ConcurrentHashMap<String, ActiveDownload>()
+    private val pendingBlobNonces = ConcurrentHashMap.newKeySet<String>()
 
     private val mediaPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -106,6 +138,12 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         super.onCreate(savedInstanceState)
 
         val root = FrameLayout(this)
@@ -118,12 +156,27 @@ class MainActivity : AppCompatActivity() {
         root.addView(webView)
         setContentView(root)
 
+        applySystemBarMode()
+
+        // Kein Padding fuer Status-/Nav-Leiste (echtes Fullscreen / Edge-to-Edge),
+        // aber weiterhin Platz fuer die Bildschirmtastatur (IME), damit Eingabefelder sichtbar bleiben.
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
-            )
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = ime.bottom > 0
+            view.setPadding(0, 0, 0, ime.bottom)
+
+            if (HIDE_SYSTEM_BARS && wasImeVisible && !imeVisible) {
+                view.post { applySystemBarMode() }
+            }
+            wasImeVisible = imeVisible
+
+            if (imeVisible) {
+                WindowInsetsCompat.Builder(insets)
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                    .build()
+            } else {
+                insets
+            }
         }
 
         configureWebView()
@@ -135,9 +188,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemBarMode()
+        }
+    }
+
+    private fun applySystemBarMode() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (HIDE_SYSTEM_BARS) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
-        WebView.setWebContentsDebuggingEnabled(true)
+        // Security: Kein Remote-Debugging ueber USB/Chrome DevTools erlauben
+        WebView.setWebContentsDebuggingEnabled(false)
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
@@ -148,17 +221,26 @@ class MainActivity : AppCompatActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
-            allowFileAccess = true
+            // Security: Kein file://-Zugriff noetig (Uploads laufen ueber FileProvider content://)
+            allowFileAccess = false
             allowContentAccess = true
             mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // Security: Kein unverschluesseltes HTTP innerhalb von HTTPS zulassen
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             loadWithOverviewMode = true
             useWideViewPort = true
         }
 
+        webView.addJavascriptInterface(DownloadBridge(), "AndroidDownloadBridge")
+
         val appHost = Uri.parse(APP_URL).host
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                injectDownloadHelperScript(view)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -166,20 +248,17 @@ class MainActivity : AppCompatActivity() {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: return false
 
-                if (scheme == "http" || scheme == "https") {
-                    if (uri.host == appHost) {
-                        return false
-                    }
-                    // Externe Links im System-Browser oeffnen
-                    return try {
-                        startActivity(Intent(Intent.ACTION_VIEW, uri))
-                        true
-                    } catch (_: Exception) {
-                        false
-                    }
+                // blob: und data: niemals abfangen, damit der DownloadListener greift
+                if (scheme == "blob" || scheme == "data") {
+                    return false
                 }
 
-                // mailto:, tel:, geo: etc. an das System weitergeben
+                // Nur HTTPS auf der eigenen Domain innerhalb der WebView laden
+                if (scheme == "https" && uri.host.equals(appHost, ignoreCase = true)) {
+                    return false
+                }
+
+                // Externe Links, unverschluesseltes HTTP, mailto:, tel:, geo: an das System geben
                 return try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                     true
@@ -187,6 +266,10 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
             }
+        }
+
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            handleWebDownload(url, userAgent, contentDisposition, mimetype)
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -216,6 +299,16 @@ class MainActivity : AppCompatActivity() {
                 origin: String?,
                 callback: GeolocationPermissions.Callback?
             ) {
+                // Security: Live-Standort ausschliesslich fuer die eigene HTTPS-Origin erlauben
+                val parsed = origin?.let { Uri.parse(it) }
+                val isAllowedOrigin = parsed?.scheme.equals("https", ignoreCase = true) &&
+                    parsed?.host.equals(appHost, ignoreCase = true)
+
+                if (!isAllowedOrigin) {
+                    callback?.invoke(origin, false, false)
+                    return
+                }
+
                 if (ContextCompat.checkSelfPermission(
                         this@MainActivity,
                         Manifest.permission.ACCESS_FINE_LOCATION
@@ -228,6 +321,367 @@ class MainActivity : AppCompatActivity() {
                     geoPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
                 }
             }
+        }
+    }
+
+    /**
+     * Merkt sich den Dateinamen aus <a download="..."> und verzoegert URL.revokeObjectURL,
+     * damit Videos/PDFs aus blob:-URLs sauber per fetch() ausgelesen werden koennen.
+     */
+    private fun injectDownloadHelperScript(view: WebView?) {
+        val script = """
+            (function() {
+              if (window.__rfDownloadHooked) return;
+              window.__rfDownloadHooked = true;
+              window.__rfDownloadNames = Object.create(null);
+
+              function rememberAnchor(el) {
+                if (!el) return;
+                var a = el.closest ? el.closest('a[href]') : (el.tagName === 'A' ? el : null);
+                if (a && a.href && a.download) {
+                  window.__rfDownloadNames[a.href] = a.download;
+                }
+              }
+
+              document.addEventListener('click', function(e) {
+                rememberAnchor(e.target);
+              }, true);
+
+              var origClick = HTMLAnchorElement.prototype.click;
+              HTMLAnchorElement.prototype.click = function() {
+                if (this.href && this.download) {
+                  window.__rfDownloadNames[this.href] = this.download;
+                }
+                return origClick.apply(this, arguments);
+              };
+
+              var origRevoke = URL.revokeObjectURL;
+              URL.revokeObjectURL = function(u) {
+                setTimeout(function() {
+                  try { origRevoke.call(URL, u); } catch (_) {}
+                }, 60000);
+              };
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(script, null)
+    }
+
+    private fun handleWebDownload(
+        url: String?,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimetype: String?
+    ) {
+        if (url.isNullOrBlank()) return
+
+        when {
+            url.startsWith("blob:", ignoreCase = true) -> {
+                val guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                startBlobDownload(url, guessedName, mimetype)
+            }
+            url.startsWith("data:", ignoreCase = true) -> {
+                val guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                saveDataUrl(url, guessedName, mimetype)
+            }
+            url.startsWith("https://", ignoreCase = true) -> {
+                enqueueHttpDownload(url, userAgent, contentDisposition, mimetype)
+            }
+            else -> {
+                Toast.makeText(this, "Download-Typ nicht unterstuetzt.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun enqueueHttpDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimetype: String?
+    ) {
+        val guessed = URLUtil.guessFileName(url, contentDisposition, mimetype)
+        val fileName = buildFinalFileName(guessed, mimetype)
+        try {
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                if (!mimetype.isNullOrBlank()) {
+                    setMimeType(mimetype)
+                }
+                val cookies = CookieManager.getInstance().getCookie(url)
+                if (!cookies.isNullOrBlank()) {
+                    addRequestHeader("Cookie", cookies)
+                }
+                if (!userAgent.isNullOrBlank()) {
+                    addRequestHeader("User-Agent", userAgent)
+                }
+                setTitle(fileName)
+                setDescription("Wird heruntergeladen...")
+                setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, "Download gestartet: $fileName", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "Download fehlgeschlagen: ${e.message ?: "Unbekannter Fehler"}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun startBlobDownload(blobUrl: String, fallbackName: String, mimetype: String?) {
+        Toast.makeText(this, "Speichere Datei in Downloads...", Toast.LENGTH_SHORT).show()
+
+        // Security: Einmal-Token pro nativ ausgeloestem Download, damit fremdes JS/iFrames
+        // die Download-Bridge nicht unbefugt aufrufen koennen.
+        val nonce = UUID.randomUUID().toString()
+        pendingBlobNonces.add(nonce)
+
+        val js = """
+            (async function() {
+              var nonce = ${JSONObject.quote(nonce)};
+              var dlId = null;
+              try {
+                var url = ${JSONObject.quote(blobUrl)};
+                var suggestedMime = ${JSONObject.quote(mimetype ?: "")};
+                var fallbackName = ${JSONObject.quote(fallbackName)};
+                var rememberedName = (window.__rfDownloadNames && window.__rfDownloadNames[url]) || "";
+                var resp = await fetch(url);
+                if (!resp.ok) throw new Error('Blob-Abruf fehlgeschlagen (' + resp.status + ')');
+                var blob = await resp.blob();
+                var mime = blob.type || suggestedMime || 'application/octet-stream';
+                var fileName = rememberedName || fallbackName;
+                dlId = AndroidDownloadBridge.startDownload(nonce, fileName, mime);
+                if (!dlId) throw new Error('Konnte Zieldatei in Downloads nicht anlegen');
+
+                var chunkSize = 512 * 1024;
+                var offset = 0;
+                while (offset < blob.size) {
+                  var slice = blob.slice(offset, offset + chunkSize);
+                  var buf = await slice.arrayBuffer();
+                  var bytes = new Uint8Array(buf);
+                  var binary = '';
+                  var step = 8192;
+                  for (var i = 0; i < bytes.length; i += step) {
+                    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+                  }
+                  var ok = AndroidDownloadBridge.appendChunk(dlId, btoa(binary));
+                  if (!ok) throw new Error('Fehler beim Schreiben der Daten');
+                  offset += chunkSize;
+                }
+                AndroidDownloadBridge.finishDownload(dlId);
+              } catch (e) {
+                AndroidDownloadBridge.failDownload(nonce, dlId || '', String(e && e.message ? e.message : e));
+              }
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun saveDataUrl(dataUrl: String, fallbackName: String, mimetype: String?) {
+        ioExecutor.execute {
+            var startedId: String? = null
+            try {
+                val commaIdx = dataUrl.indexOf(',')
+                if (commaIdx < 0) throw IllegalArgumentException("Ungueltige Data-URL")
+                val header = dataUrl.substring(5, commaIdx)
+                val payload = dataUrl.substring(commaIdx + 1)
+                val isBase64 = header.endsWith(";base64", ignoreCase = true)
+                val extractedMime = header.substringBefore(';').ifBlank {
+                    mimetype ?: "application/octet-stream"
+                }
+                val bytes = if (isBase64) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else {
+                    Uri.decode(payload).toByteArray(Charsets.UTF_8)
+                }
+                val id = beginNativeDownload(fallbackName, extractedMime)
+                    ?: throw IllegalStateException("Zieldatei konnte nicht erstellt werden")
+                startedId = id
+                val active = activeDownloads[id] ?: throw IllegalStateException("Download nicht aktiv")
+                active.outputStream.write(bytes)
+                completeNativeDownload(id)
+            } catch (e: Exception) {
+                abortNativeDownload(startedId, e.message ?: "Data-Download fehlgeschlagen")
+            }
+        }
+    }
+
+    private fun beginNativeDownload(fileName: String?, mimeType: String?): String? {
+        return try {
+            val target = createDownloadTarget(fileName, mimeType) ?: return null
+            val id = UUID.randomUUID().toString()
+            activeDownloads[id] = target
+            id
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun completeNativeDownload(downloadId: String) {
+        val active = activeDownloads.remove(downloadId) ?: return
+        try {
+            active.outputStream.flush()
+            active.outputStream.close()
+            if (active.mediaStoreUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(active.mediaStoreUri, doneValues, null, null)
+            } else if (active.legacyFile != null) {
+                MediaScannerConnection.scanFile(
+                    this,
+                    arrayOf(active.legacyFile.absolutePath),
+                    null,
+                    null
+                )
+            }
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    "Gespeichert in Downloads: ${active.fileName}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } catch (e: Exception) {
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    "Fehler beim Abschliessen: ${e.message ?: "Unbekannt"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun abortNativeDownload(downloadId: String?, errorMessage: String?) {
+        val active = if (!downloadId.isNullOrBlank()) activeDownloads.remove(downloadId) else null
+        if (active != null) {
+            try {
+                active.outputStream.close()
+            } catch (_: Exception) {
+            }
+            if (active.mediaStoreUri != null) {
+                try {
+                    contentResolver.delete(active.mediaStoreUri, null, null)
+                } catch (_: Exception) {
+                }
+            }
+            active.legacyFile?.delete()
+        }
+        runOnUiThread {
+            Toast.makeText(
+                this,
+                "Download fehlgeschlagen: ${errorMessage ?: "Unbekannter Fehler"}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun createDownloadTarget(rawName: String?, rawMime: String?): ActiveDownload? {
+        val safeMime = rawMime?.substringBefore(';')?.trim()?.ifBlank { null }
+            ?: "application/octet-stream"
+        val fileName = buildFinalFileName(rawName, safeMime)
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            val out = contentResolver.openOutputStream(uri) ?: run {
+                contentResolver.delete(uri, null, null)
+                return null
+            }
+            ActiveDownload(fileName = fileName, outputStream = out, mediaStoreUri = uri)
+        } else {
+            val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            ActiveDownload(fileName = fileName, outputStream = FileOutputStream(file), legacyFile = file)
+        }
+    }
+
+    private fun buildFinalFileName(rawName: String?, mime: String?): String {
+        val cleaned = (rawName ?: "")
+            .substringAfterLast('/')
+            .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+            .trim()
+
+        val baseName = if (
+            cleaned.isBlank() ||
+            cleaned.equals("downloadfile", ignoreCase = true) ||
+            cleaned.equals("downloadfile.bin", ignoreCase = true)
+        ) {
+            "reisefaden_${System.currentTimeMillis()}"
+        } else {
+            cleaned
+        }
+
+        val normalizedMime = mime?.substringBefore(';')?.trim()?.lowercase()
+        val ext = when (normalizedMime) {
+            "video/mp4" -> "mp4"
+            "video/webm" -> "webm"
+            "video/quicktime" -> "mov"
+            "application/pdf" -> "pdf"
+            "image/jpeg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "application/zip" -> "zip"
+            else -> normalizedMime?.let {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(it)
+            }
+        }
+
+        if (ext.isNullOrBlank()) return baseName
+        if (baseName.endsWith(".$ext", ignoreCase = true)) return baseName
+        if (baseName.endsWith(".bin", ignoreCase = true)) {
+            return baseName.dropLast(4) + ".$ext"
+        }
+        val hasExtension = baseName.contains('.') && baseName.substringAfterLast('.').length in 1..5
+        return if (hasExtension) baseName else "$baseName.$ext"
+    }
+
+    private inner class DownloadBridge {
+
+        @JavascriptInterface
+        fun startDownload(nonce: String?, fileName: String?, mimeType: String?): String {
+            if (nonce.isNullOrBlank() || !pendingBlobNonces.remove(nonce)) {
+                return ""
+            }
+            return beginNativeDownload(fileName, mimeType) ?: ""
+        }
+
+        @JavascriptInterface
+        fun appendChunk(downloadId: String, base64Chunk: String): Boolean {
+            val active = activeDownloads[downloadId] ?: return false
+            return try {
+                val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                active.outputStream.write(bytes)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun finishDownload(downloadId: String) {
+            completeNativeDownload(downloadId)
+        }
+
+        @JavascriptInterface
+        fun failDownload(nonce: String?, downloadId: String?, errorMessage: String?) {
+            val hasActive = !downloadId.isNullOrBlank() && activeDownloads.containsKey(downloadId)
+            val hadValidNonce = !nonce.isNullOrBlank() && pendingBlobNonces.remove(nonce)
+            if (!hasActive && !hadValidNonce) {
+                return
+            }
+            abortNativeDownload(downloadId, errorMessage)
         }
     }
 
@@ -510,6 +964,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingBlobNonces.clear()
+        activeDownloads.values.forEach {
+            try {
+                it.outputStream.close()
+            } catch (_: Exception) {
+            }
+        }
+        activeDownloads.clear()
         ioExecutor.shutdown()
         super.onDestroy()
     }
